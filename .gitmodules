@@ -65,3 +65,7 @@
 	path = TandemKit
 	url = https://github.com/jwoglom/TandemKit.git
 	branch = dev
+[submodule "patches"]
+	path = patches
+	url = https://github.com/zachazlett-org/Trio-Patches-By-Zac-and-Claude.git
+	branch = main

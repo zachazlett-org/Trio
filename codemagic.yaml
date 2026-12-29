@@ -1,0 +1,116 @@
+# Builds Trio on Codemagic instead of GitHub Actions and uploads it to TestFlight.
+# Uses Trio's own fastlane scripts and your existing Match-Secrets repository.
+#
+# In Codemagic, create these six variables in a group named: trio_secrets
+#   TEAMID, FASTLANE_ISSUER_ID, FASTLANE_KEY_ID, FASTLANE_KEY, GH_PAT, MATCH_PASSWORD
+# Never put their values in this file: this repository is public.
+#
+# There is no "triggering" section, so builds only start when you start them.
+
+definitions:
+  steps:
+    - &prepare
+      name: Check secrets and prepare
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        missing=""
+        for name in TEAMID FASTLANE_ISSUER_ID FASTLANE_KEY_ID FASTLANE_KEY GH_PAT MATCH_PASSWORD; do
+          if [ -z "${!name:-}" ]; then missing="$missing $name"; fi
+        done
+        if [ -n "$missing" ]; then
+          echo "ERROR: missing from the trio_secrets group:$missing"
+          exit 1
+        fi
+        case "$FASTLANE_KEY" in
+          *"BEGIN PRIVATE KEY"*"END PRIVATE KEY"*) ;;
+          *) echo "ERROR: FASTLANE_KEY must include its BEGIN and END PRIVATE KEY lines"; exit 1 ;;
+        esac
+
+        # Trio's fastlane scripts expect the names GitHub Actions uses.
+        {
+          echo "GITHUB_WORKSPACE=$CM_BUILD_DIR"
+          echo "GITHUB_REPOSITORY=$CM_REPO_SLUG"
+          echo "GITHUB_REPOSITORY_OWNER=${CM_REPO_SLUG%%/*}"
+          echo "GITHUB_SERVER_URL=https://github.com"
+          echo "GITHUB_REF_NAME=$CM_BRANCH"
+          echo "GIT_BRANCH=$CM_BRANCH"
+        } >> "$CM_ENV"
+
+        cd "$CM_BUILD_DIR"
+        xcodebuild -version
+        git submodule update --init --recursive
+        bundle install
+
+workflows:
+  trio-build:
+    name: Build Trio
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: "27.0"
+      groups:
+        - trio_secrets
+    scripts:
+      - *prepare
+      - name: Apply patches, if any
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          # Same rules as .github/workflows/build_trio.yml: one at a time in name order,
+          # skip a patch that is already in the code, stop and name one that does not fit.
+          # The patches folder is a link (submodule) to zachazlett-org/Trio-Patches-By-Zac-and-Claude.
+          if [ ! -f ./patches/README.md ]; then
+            echo "ERROR: the patches did not download from the linked repository. Check that Trio-Patches-By-Zac-and-Claude is public, then build again."
+            exit 1
+          fi
+          shopt -s nullglob
+          for patch in ./patches/*.patch ./patches/*.diff; do
+            name=$(basename "$patch")
+            if git apply --check --whitespace=fix "$patch" 2> /dev/null; then
+              git apply --whitespace=fix "$patch"
+              echo "Applied $name"
+            elif git apply --check --reverse --whitespace=fix "$patch" 2> /dev/null; then
+              echo "WARNING: $name is already in the code, so it was skipped."
+            else
+              git apply --check --whitespace=fix "$patch" || true
+              echo "ERROR: $name does not apply to this version of Trio. Update it or remove it from the patches folder, then build again."
+              exit 1
+            fi
+          done
+      - name: Build and sign Trio
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          bundle exec fastlane build_trio
+      - name: Upload to TestFlight
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          bundle exec fastlane release
+    artifacts:
+      - buildlog/**
+      - artifacts/*.ipa
+
+  # Only needed if "Build Trio" fails because a certificate or profile is missing.
+  # Creates what is missing. It does not revoke anything.
+  trio-certificates:
+    name: Create Trio certificates (only if needed)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: "27.0"
+      groups:
+        - trio_secrets
+    scripts:
+      - *prepare
+      - name: Add identifiers and create certificates
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          bundle exec fastlane identifiers
+          bundle exec fastlane certs
